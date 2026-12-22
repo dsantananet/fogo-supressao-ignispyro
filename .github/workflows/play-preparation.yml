@@ -49,9 +49,18 @@ jobs:
           ''',encoding='utf-8')
           Path('android/app/src/main/assets/public/updates.js').write_text('// Play preparation: external APK updater disabled.\n',encoding='utf-8')
           PY
+          python3 - <<'PY'
+          from pathlib import Path
+          roots=[Path('android'),Path('node_modules/@capacitor')]
+          for root in roots:
+              for p in root.rglob('*.gradle'):
+                  s=p.read_text(encoding='utf-8')
+                  if 'mavenCentral()' in s:
+                      p.write_text(s.replace('mavenCentral()', "maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }"),encoding='utf-8')
+          PY
       - name: Build and lint
         working-directory: android
-        run: bash gradlew --no-daemon bundleRelease lintRelease
+        run: bash gradlew --no-daemon --no-parallel --max-workers=2 bundleRelease lintRelease
       - name: Sign with existing distribution identity
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
