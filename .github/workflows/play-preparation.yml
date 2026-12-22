@@ -1,0 +1,83 @@
+name: Prepare signed Play bundle (no release)
+on:
+  push:
+    branches: ['play/preparacao-20261222']
+    paths: ['.github/workflows/play-preparation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  signed-bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+          log-accepted-android-sdk-licenses: false
+      - name: Generate isolated Play candidate
+        run: |
+          npm install --no-audit --no-fund --save-exact @capacitor/core@7.6.11 @capacitor/android@7.6.11 @capacitor/cli@7.6.11
+          npx cap add android
+          node android-src/prepare.mjs
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('android/variables.gradle')
+          p.write_text(p.read_text().replace('compileSdkVersion = 35','compileSdkVersion = 36').replace('targetSdkVersion = 35','targetSdkVersion = 36'),encoding='utf-8')
+          p=Path('android/build.gradle')
+          p.write_text(p.read_text().replace('gradle:8.7.2','gradle:8.9.2'),encoding='utf-8')
+          p=Path('android/app/build.gradle')
+          s=re.sub(r'versionCode \d+','versionCode 10202',p.read_text())
+          p.write_text(re.sub(r'versionName "[^"]+"','versionName "1.2.1-play-prep.1"',s),encoding='utf-8')
+          p=Path('android/app/src/main/java/pt/ignispyro/fogosupressao/ReleaseUpdates.java')
+          s=p.read_text(encoding='utf-8')
+          start=s.index('    @PluginMethod\n    public void download')
+          p.write_text(s[:start]+'''    @PluginMethod
+              public void download(PluginCall call) {
+                  call.reject("Updates for this variant are distributed through Google Play.");
+              }
+          }
+          ''',encoding='utf-8')
+          Path('android/app/src/main/assets/public/updates.js').write_text('// Play preparation: external APK updater disabled.\n',encoding='utf-8')
+          PY
+      - name: Build and lint
+        working-directory: android
+        run: bash gradlew --no-daemon bundleRelease lintRelease
+      - name: Sign with existing distribution identity
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          SIGNING_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEYSTORE_B64" && test -n "$SIGNING_PASSWORD"
+          keyfile="$(mktemp)"
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keyfile"
+          mkdir play-output
+          keytool -exportcert -alias fogotecnico -keystore "$keyfile" -storetype PKCS12 -storepass:env SIGNING_PASSWORD -file play-output/certificate.der
+          actual="$(sha256sum play-output/certificate.der | cut -d' ' -f1)"
+          test "$actual" = '7c19e715703f695dfaef8432e09e596c785ec526ada2af6fbc147057ae588ea5'
+          bundle="play-output/IGNISPYRO-fogo-supressao-API36-SIGNED-ORIGINAL.aab"
+          cp android/app/build/outputs/bundle/release/app-release.aab "$bundle"
+          jarsigner -keystore "$keyfile" -storetype PKCS12 -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD -sigalg SHA256withRSA -digestalg SHA-256 "$bundle" fogotecnico
+          jarsigner -verify "$bundle" > play-output/signature-verification.txt
+          grep -q 'jar verified' play-output/signature-verification.txt
+          keytool -printcert -jarfile "$bundle" >> play-output/signature-verification.txt
+          cp android/app/build/reports/lint-results-release.xml play-output/
+          sha256sum play-output/* > play-output/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fogo-supressao-play-signed-original
+          path: play-output/*
+          retention-days: 30
+          if-no-files-found: error
