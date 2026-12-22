@@ -84,6 +84,48 @@ jobs:
           keytool -printcert -jarfile "$bundle" >> play-output/signature-verification.txt
           cp android/app/build/reports/lint-results-release.xml play-output/
           sha256sum play-output/* > play-output/SHA256SUMS.txt
+      - name: Build isolated physical QA APK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('android/app/build.gradle')
+          p.write_text(p.read_text(encoding='utf-8')+"""
+          android {
+            buildTypes {
+              playQaRelease {
+                initWith release
+                applicationIdSuffix '.playqa'
+                debuggable false
+                signingConfig null
+                matchingFallbacks = ['release']
+              }
+            }
+          }
+          """,encoding='utf-8')
+          p=Path('android/app/src/playQaRelease/AndroidManifest.xml')
+          p.parent.mkdir(parents=True,exist_ok=True)
+          p.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools"><application android:label="fogo-supressao Play QA" tools:replace="android:label" /></manifest>',encoding='utf-8')
+          PY
+          cd android
+          bash gradlew --no-daemon --no-parallel --max-workers=2 assemblePlayQaRelease
+      - name: Sign isolated QA APK with the same original identity
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          SIGNING_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keyfile="$(mktemp)"
+          certfile="$(mktemp)"
+          trap 'rm -f "$keyfile" "$certfile"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keyfile"
+          keytool -exportcert -alias fogotecnico -keystore "$keyfile" -storetype PKCS12 -storepass:env SIGNING_PASSWORD -file "$certfile"
+          test "$(sha256sum "$certfile" | cut -d' ' -f1)" = '7c19e715703f695dfaef8432e09e596c785ec526ada2af6fbc147057ae588ea5'
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/zipalign" -P 16 -f 4 android/app/build/outputs/apk/playQaRelease/app-playQaRelease-unsigned.apk "$RUNNER_TEMP/qa-aligned.apk"
+          "$tools/apksigner" sign --ks "$keyfile" --ks-type PKCS12 --ks-key-alias fogotecnico --ks-pass env:SIGNING_PASSWORD --out "play-output/INTERNAL-QA-fogo-supressao-API36.apk" "$RUNNER_TEMP/qa-aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs "play-output/INTERNAL-QA-fogo-supressao-API36.apk" > play-output/qa-apk-verification.txt
+          (cd play-output && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum) > play-output/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: fogo-supressao-play-signed-original
